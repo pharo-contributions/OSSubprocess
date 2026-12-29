@@ -135,9 +135,9 @@ OSSVMProcess >> checkFinishedChild: aSubprocess pid: aPid [
 OSSVMProcess >> checkFinishedChildren [
 	"Collects the exit status of each child that has finished"
 
-	(accessProtect critical: [ uncollectedChildren copy ]) do: [ :each |
+	(accessProtect critical: [ self uncollectedChildren copy ]) do: [ :each |
 		(self checkFinishedChild: each value pid: each key) ifTrue: [
-			accessProtect critical: [ uncollectedChildren remove: each ] ] ]
+			accessProtect critical: [ self uncollectedChildren remove: each ] ] ]
 ]
 
 { #category : 'childs management' }
@@ -194,8 +194,6 @@ OSSVMProcess >> initialize [
 	pid := systemAccessor getPid.
 	childListTreshold := 20. "Once child list gets bigger than this number, we delete all exited processes"
 	self initializeSessionID.
-	"Associations from the pid of a child to its OSSUnixSubprocess, which has another pid after a second run"
-	uncollectedChildren := OrderedCollection new.
 	childRegistered := Semaphore new.
 	self initializeChildWatcher.
 ]
@@ -222,7 +220,7 @@ OSSVMProcess >> initializeChildWatcher [
 	pollingDelay := Delay forMilliseconds: 30.
 	childWatcher ifNil: [
 		childWatcher := [ [
-			[ uncollectedChildren isEmpty ] whileTrue: [ childRegistered wait ].
+			[ accessProtect critical: [ self uncollectedChildren isEmpty ] ] whileTrue: [ childRegistered wait ].
 			self checkFinishedChildren.
 			pollingDelay wait ] repeat
 		] newProcess priority: Processor highIOPriority.
@@ -314,8 +312,8 @@ OSSVMProcess >> registerChildProcess: anOSProcess [
 	The process may have finished before this registration: its exit status stays available until #checkFinishedChildren"
 
 	accessProtect critical: [
-		childProcessList addFirst: anOSProcess.
-		uncollectedChildren add: anOSProcess pid -> anOSProcess ].
+		self uncollectedChildren add: anOSProcess pid -> anOSProcess.
+		childProcessList addFirst: anOSProcess ].
 	childRegistered signal.
 	self pruneExitedChildrenAfter: childListTreshold.
 	^ anOSProcess
@@ -349,6 +347,26 @@ OSSVMProcess >> shutDown: quitting [
 { #category : 'accessing' }
 OSSVMProcess >> systemAccessor [
 	^ systemAccessor 
+]
+
+{ #category : 'child watching' }
+OSSVMProcess >> uncollectedChildren [
+	"Answers the children whose exit status was not collected yet, as associations from a pid to its OSSUnixSubprocess,
+	which has another pid after a second run. Send this only while holding accessProtect.
+	It is lazy because an update of the code keeps the live vmProcess, whose children may still run."
+
+	^ uncollectedChildren ifNil: [
+		uncollectedChildren := childProcessList
+			reject: [ :child | child isComplete ]
+			thenCollect: [ :child | child pid -> child ] ]
+]
+
+{ #category : 'child watching' }
+OSSVMProcess >> unfinishedChildren [
+	"Answers the registered children whose exit status was not collected yet.
+	The child watcher of an earlier version sends this. It goes on running after this version is loaded over that one."
+
+	^ accessProtect critical: [ childProcessList reject: [ :child | child isComplete ] ]
 ]
 
 { #category : 'child watching' }

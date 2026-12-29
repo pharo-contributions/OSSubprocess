@@ -99,6 +99,22 @@ OSSVMProcessTest >> testChildWhoseExitStatusIsCollectedByOthersCompletes [
 ]
 
 { #category : #tests }
+OSSVMProcessTest >> testChildrenAreCollectedAfterUpdateOfTheCode [
+	"An update keeps the live vmProcess, in which a new variable is nil"
+	| commands |
+	commands := #( 'sleep 1; exit 3' 'exit 4' ) collect: [ :script |
+		self newCommand
+			command: '/bin/sh';
+			arguments: { '-c'. script };
+			yourself ].
+	commands first run.
+	OSSVMProcess vmProcess instVarNamed: 'uncollectedChildren' put: nil.
+	commands second run.
+	commands do: [ :command | command waitForExitWithTimeout: 5 seconds ].
+	self assert: (commands collect: [ :command | command exitStatusInterpreter exitStatus ]) equals: #( 3 4 )
+]
+
+{ #category : #tests }
 OSSVMProcessTest >> testChildrenCollectionsWithOneProcessBeforeAndAfter [
 	| command | 
 	OSSVMProcess vmProcess initializeAllMyChildren. 
