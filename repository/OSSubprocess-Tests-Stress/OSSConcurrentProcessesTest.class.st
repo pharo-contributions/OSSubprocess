@@ -4,13 +4,6 @@ Class {
 	#category : 'OSSubprocess-Tests-Stress'
 }
 
-{ #category : #helpers }
-OSSConcurrentProcessesTest >> isCollected: aCommand [
-	"Answers whether aCommand is not a child of the vmProcess any more, not even a zombie"
-
-	^ (OSSVMProcess vmProcess primitiveWaitpid: aCommand pid statusPointer: ExternalAddress new options: 1 "WNOHANG") = -1
-]
-
 { #category : #tests }
 OSSConcurrentProcessesTest >> launchAndWaitForProcessesToFinish: numberOfProcesses [
 
@@ -75,5 +68,5 @@ OSSConcurrentProcessesTest >> testManyShortProcessesWhileVMPollsForEvents [
 		8 timesRepeat: [ ended wait ] ] ensure: [ poller terminate ].
 	commands withIndexDo: [ :command :index |
 		self assert: command exitStatusInterpreter exitStatus equals: index \\ 256.
-		self assert: (self isCollected: command) ]
+		self assert: (self isCollected: command pid) ]
 ]

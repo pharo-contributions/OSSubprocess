@@ -619,6 +619,8 @@ OSSUnixSubprocess >> internalRun [
 		
 	"Pid is of type pid_t, which is mostly 32bits even in 64bit platforms"
 	pid := pidtPointer unsignedLongAt: 1.
+	"A second run has its own exit status"
+	exitStatus := nil.
 	OSSVMProcess vmProcess registerChildProcess: self.
 	
 ]

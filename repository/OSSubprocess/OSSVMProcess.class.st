@@ -21,7 +21,8 @@ Class {
 		'mutexForCwd',
 		'sigChldSemaphore',
 		'childWatcher',
-		'childRegistered'
+		'childRegistered',
+		'uncollectedChildren'
 	],
 	#classVars : [
 		'VMProcess'
@@ -107,9 +108,10 @@ OSSVMProcess >> allMyChildren [
 ]
 
 { #category : 'child watching' }
-OSSVMProcess >> checkFinishedChild: aSubprocess [
-	"Does a waitpid() with the flag WNOHANG, which answers immediately: 0 if the child still runs, its pid if it has exited.
-	It asks for the pid of aSubprocess and never for any child (-1), because the exit status can be collected only once:
+OSSVMProcess >> checkFinishedChild: aSubprocess pid: aPid [
+	"Answers whether the child aPid, which aSubprocess started, has finished. If so, collects its exit status.
+	Does a waitpid() with the flag WNOHANG, which answers immediately: 0 if the child still runs, its pid if it has exited.
+	It asks for aPid and never for any child (-1), because the exit status can be collected only once:
 	the one of a child started by other means belongs to whoever started it.
 
 	http://man7.org/linux/man-pages/man2/waitpid.2.html"
@@ -117,21 +119,25 @@ OSSVMProcess >> checkFinishedChild: aSubprocess [
 	| statusPointer returnValue |
 	statusPointer := ExternalAddress allocate: systemAccessor sizeOfInt.
 	[
-		returnValue := self primitiveWaitpid: aSubprocess pid statusPointer: statusPointer options: WNOHANG.
-		returnValue = 0 ifTrue: [ ^ self ].
-		aSubprocess setExitStatus: (returnValue = aSubprocess pid
-				ifTrue: [ statusPointer signedLongAt: 1 ]
-				ifFalse: [ self unknownExitStatus ]).
-		aSubprocess processHasExitNotification ]
-			ensure: [ statusPointer free ]
+		returnValue := self primitiveWaitpid: aPid statusPointer: statusPointer options: WNOHANG.
+		returnValue = 0 ifTrue: [ ^ false ].
+		"After a second run, aSubprocess is about its new child, and nobody asks for the status of the previous one"
+		(aSubprocess pid = aPid and: [ aSubprocess isComplete not ]) ifTrue: [
+			aSubprocess setExitStatus: (returnValue = aPid
+					ifTrue: [ statusPointer signedLongAt: 1 ]
+					ifFalse: [ self unknownExitStatus ]).
+			aSubprocess processHasExitNotification ] ]
+			ensure: [ statusPointer free ].
+	^ true
 ]
 
 { #category : 'child watching' }
 OSSVMProcess >> checkFinishedChildren [
-	"Collects the exit status of each registered child that has finished.
-	A child that was run twice is registered twice, but completes only once"
+	"Collects the exit status of each child that has finished"
 
-	self unfinishedChildren asSet do: [ :child | self checkFinishedChild: child ]
+	(accessProtect critical: [ uncollectedChildren copy ]) do: [ :each |
+		(self checkFinishedChild: each value pid: each key) ifTrue: [
+			accessProtect critical: [ uncollectedChildren remove: each ] ] ]
 ]
 
 { #category : 'childs management' }
@@ -188,6 +194,8 @@ OSSVMProcess >> initialize [
 	pid := systemAccessor getPid.
 	childListTreshold := 20. "Once child list gets bigger than this number, we delete all exited processes"
 	self initializeSessionID.
+	"Associations from the pid of a child to its OSSUnixSubprocess, which has another pid after a second run"
+	uncollectedChildren := OrderedCollection new.
 	childRegistered := Semaphore new.
 	self initializeChildWatcher.
 ]
@@ -214,7 +222,7 @@ OSSVMProcess >> initializeChildWatcher [
 	pollingDelay := Delay forMilliseconds: 30.
 	childWatcher ifNil: [
 		childWatcher := [ [
-			[ self unfinishedChildren isEmpty ] whileTrue: [ childRegistered wait ].
+			[ uncollectedChildren isEmpty ] whileTrue: [ childRegistered wait ].
 			self checkFinishedChildren.
 			pollingDelay wait ] repeat
 		] newProcess priority: Processor highIOPriority.
@@ -303,9 +311,11 @@ OSSVMProcess >> pruneExitedChildrenAfter: size [
 OSSVMProcess >> registerChildProcess: anOSProcess [
 	"Register anOSProcess, and trim the child process registry to prevent excessive
 	accumulation of exited children.
-	The process may have finished before this registration: its exit status stays available until #checkFinishedChild:"
+	The process may have finished before this registration: its exit status stays available until #checkFinishedChildren"
 
-	accessProtect critical: [ childProcessList addFirst: anOSProcess ].
+	accessProtect critical: [
+		childProcessList addFirst: anOSProcess.
+		uncollectedChildren add: anOSProcess pid -> anOSProcess ].
 	childRegistered signal.
 	self pruneExitedChildrenAfter: childListTreshold.
 	^ anOSProcess
@@ -339,13 +349,6 @@ OSSVMProcess >> shutDown: quitting [
 { #category : 'accessing' }
 OSSVMProcess >> systemAccessor [
 	^ systemAccessor 
-]
-
-{ #category : 'child watching' }
-OSSVMProcess >> unfinishedChildren [
-	"Answers the registered children whose exit status was not collected yet"
-
-	^ accessProtect critical: [ childProcessList reject: [ :child | child isComplete ] ]
 ]
 
 { #category : 'child watching' }

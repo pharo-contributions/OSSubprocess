@@ -164,6 +164,38 @@ OSSVMProcessTest >> testPruneExitedChildrenAfter [
 ]
 
 { #category : #tests }
+OSSVMProcessTest >> testRunAgainAfterExit [
+	| command |
+	command := self newCommand
+		command: '/bin/sh';
+		arguments: #( '-c' 'exit 3' );
+		runAndWait.
+	command
+		arguments: #( '-c' 'exit 4' );
+		run;
+		waitForExitWithTimeout: 5 seconds.
+	self assert: command exitStatusInterpreter exitStatus equals: 4.
+	self assert: (self isCollected: command pid)
+]
+
+{ #category : #tests }
+OSSVMProcessTest >> testRunAgainBeforeExit [
+	| command firstPid |
+	command := self newCommand
+		command: '/bin/sh';
+		arguments: #( '-c' 'exit 3' );
+		run.
+	firstPid := command pid.
+	command
+		arguments: #( '-c' 'sleep 1; exit 4' );
+		run;
+		waitForExitWithTimeout: 5 seconds.
+	self assert: command exitStatusInterpreter exitStatus equals: 4.
+	self assert: (self isCollected: firstPid).
+	self assert: (self isCollected: command pid)
+]
+
+{ #category : #tests }
 OSSVMProcessTest >> testSigchldIsNotForwarded [
 	"See OSSVMProcess>>#initializeChildWatcher for the reason"
 	self assert: (self systemAccessor primSemaIndexFor: self systemAccessor primSigChldNumber) equals: 0
