@@ -63,6 +63,27 @@ OSSUnixSystemAccessor >> closeFileDescriptor: aFileDescription [
 
 ]
 
+{ #category : 'environment' }
+OSSUnixSystemAccessor >> environ [
+	"Answers the address of the environment of the vmProcess: a C array of pointers to KEY=VALUE strings, which ends with a NULL"
+	^ (ExternalAddress loadSymbol: 'environ' from: LibC) pointerAt: 1
+]
+
+{ #category : 'environment' }
+OSSUnixSystemAccessor >> environmentEntries [
+	"Answers the KEY=VALUE entries of the environment of the vmProcess, each as the bytes that the OS holds.
+	They are not decoded, because the OS does not require them to be valid in any encoding."
+	| environ |
+	environ := self environ.
+	environ isNull ifTrue: [ ^ #() ].
+	^ Array streamContents: [ :entries |
+		| offset entry |
+		offset := 1.
+		[ (entry := environ pointerAt: offset) isNull ] whileFalse: [
+			entries nextPut: entry bytesFromCString.
+			offset := offset + self sizeOfPointer ] ]
+]
+
 { #category : 'files' }
 OSSUnixSystemAccessor >> feof: aCFile [
 	"Answers whether a FILE* is at the end of the file or not. This is trustful for pipes too"

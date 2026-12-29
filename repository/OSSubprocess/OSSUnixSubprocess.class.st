@@ -168,8 +168,8 @@ OSSUnixSubprocess >> buildPrimitiveEnvArgument [
 	"Builds the whole env argument as expected by posix_spawn(), taking into account the variables
 	defined by the API #environmentAt:put:"
 	| envPointer |
-	"By default, if none variable was set, we add all the ones existing in parent"
-	envVariables isEmpty ifTrue: [ self addAllEnvVariablesFromParentWithoutOverride ].
+	"By default, if none variable was set, the child gets the environment of the parent as it is"
+	envVariables isEmpty ifTrue: [ ^ self systemAccessor environ ].
 	"The +1 is because we will have a NULL at the end"
 	envPointer := ExternalAddress allocate: (envVariables keys size + 1) * self systemAccessor sizeOfPointer.
 	self registerPointer: envPointer.
@@ -274,18 +274,17 @@ OSSUnixSubprocess >> collectEnvVariablesPointersInto: aPointer [
 	"Creates the pair of KEY=VALUE string, allocating the memory and adding a null terminated char to each of the env.
 	Each processed pair of KEY=VALUE is added to aPointer. "
 	envVariables keys withIndexDo: [ :aKey :index |
-		| string pointer | 
-		string := aKey trimmed , '=', (envVariables at: aKey) trimmed. 
+		| bytes pointer | 
+		bytes := (self encodeEnvString: aKey) , '=' asByteArray , (self encodeEnvString: (envVariables at: aKey)).
 		"The +1 is because string must be NULL terminated"
-		pointer := ExternalAddress allocate: string size + 1.
+		pointer := ExternalAddress allocate: bytes size + 1.
 		self registerPointer: pointer.
-		LibC memCopy: string to: pointer size: string size.
-		pointer uint8AtOffset: string size put: 0. "string terminating null char"
+		LibC memCopy: bytes to: pointer size: bytes size.
+		pointer uint8AtOffset: bytes size put: 0. "string terminating null char"
 		aPointer platformUnsignedLongAt: ((index - 1) * self systemAccessor sizeOfPointer) + 1 put: pointer value
 	].
 	"The array of pointers also needs to finish with a NULL"
 	aPointer platformUnsignedLongAt: (envVariables keys size * self systemAccessor sizeOfPointer) + 1 put: 0
-
 ]
 
 { #category : 'settings' }
@@ -321,6 +320,19 @@ OSSUnixSubprocess >> createMissingStandardStreams: aBoolean [
 	
 ]
 
+{ #category : 'env building' }
+OSSUnixSubprocess >> decodeEnvBytes: aByteArray [
+	"Answers the string for aByteArray, or aByteArray itself when that string would not give the same bytes back:
+	the OS accepts any bytes, and the child must get the same ones."
+	| string |
+	string := [ aByteArray decodeWith: encoding ]
+		on: ZnCharacterEncodingError
+		do: [ ^ aByteArray ].
+	^ (string encodeWith: encoding) = aByteArray
+		ifTrue: [ string ]
+		ifFalse: [ aByteArray ]
+]
+
 { #category : 'accessing' }
 OSSUnixSubprocess >> defaultEncoding [ 
 	^ OSPlatform current defaultEncoding 
@@ -328,8 +340,19 @@ OSSUnixSubprocess >> defaultEncoding [
 
 { #category : 'env building' }
 OSSUnixSubprocess >> defaultEnvVariablesDictionary [
-	"Get all the env vars inherit from the vmProcess as a dictionary"
-	^ Smalltalk os environment asDictionary
+	"Get all the env vars inherit from the vmProcess as a dictionary.
+	Names and values are strings, except those that the encoding cannot represent, which are byte arrays."
+	| variables |
+	variables := Dictionary new.
+	self systemAccessor environmentEntries do: [ :entry |
+		| separator |
+		separator := entry indexOf: $= asInteger.
+		"As getenv() does, ignore what has no separator and keep the first of two entries with the same name"
+		separator > 0 ifTrue: [
+			variables
+				at: (self decodeEnvBytes: (entry first: separator - 1))
+				ifAbsentPut: [ self decodeEnvBytes: (entry allButFirst: separator) ] ] ].
+	^ variables
 ]
 
 { #category : 'settings' }
@@ -457,6 +480,14 @@ OSSUnixSubprocess >> destroyPosixSpawnFileActionsT [
 		returnValue := self primitivePosixSpawnFileActionsDestroy: posixSpawnFileActionsT. 
 		returnValue = 0 ifFalse: [ self systemAccessor strerror: returnValue message: 'posix_spawn_file_actions_distroy()'. ].	
 	].
+]
+
+{ #category : 'env building' }
+OSSUnixSubprocess >> encodeEnvString: aStringOrByteArray [
+	"Answers the bytes to give to the child. See #decodeEnvBytes: for when they are already bytes."
+	^ aStringOrByteArray isString
+		ifTrue: [ aStringOrByteArray encodeWith: encoding ]
+		ifFalse: [ aStringOrByteArray ]
 ]
 
 { #category : 'settings' }

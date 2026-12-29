@@ -475,6 +475,8 @@ In this example, `outString` will be `/Users/mariano`.
 #### Inherit variables from parent
 If you don't define any variable via `#environmentAt:put:`, then by default, we will make the child process inherit all the variables from the parent process. If you did define at least one variable, then by default the child inherits no variable. However, you have the method `#addAllEnvVariablesFromParentWithoutOverride` which basically adds all the variables inherit from the parent but those that you have explicitly set (if any).
 
+The child gets the same bytes that the parent has. A name or a value that is not valid in the encoding of the subprocess is a `ByteArray` in `#envVariables`, not a `String`.
+
 
 
 ### Shell commands

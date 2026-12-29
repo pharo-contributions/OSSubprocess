@@ -19,8 +19,22 @@ OSSUnixSubprocessTest >> assertStreamsInfoWithPrevious: anObject [
 ]
 
 { #category : #helpers }
+OSSUnixSubprocessTest >> ffiLibraryName [
+	^ LibC
+]
+
+{ #category : #helpers }
 OSSUnixSubprocessTest >> getStreamsInfoForRunningTest [
 	^ self numberOfOpenFiles 
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> hexadecimalOf: aVariableName from: aCommand [
+	"Answers the value that the shell started by aCommand sees for aVariableName, as hexadecimal digits"
+	aCommand
+		shell: '/bin/sh' command: 'printf %s "$', aVariableName, '" | od -An -v -tx1 | tr -d " \n"';
+		redirectStdout;
+		runAndWaitOnExitDo: [ :command :outString | ^ outString ]
 ]
 
 { #category : #helpers }
@@ -76,6 +90,16 @@ OSSUnixSubprocessTest >> ppidOf: childPid [
 	tmpFileName asFileReference ensureDelete.
 	^ openFilesNumber
 	
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> primitiveSetenv: aName value: aValue [
+	^ self ffiCall: #( int setenv ( void* aName , void* aValue , int 1 ) )
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> primitiveUnsetenv: aName [
+	^ self ffiCall: #( int unsetenv ( void* aName ) )
 ]
 
 { #category : #'tests - env' }
@@ -536,6 +560,40 @@ OSSUnixSubprocessTest >> testGetChildStatusBeforeAndAfterFinishing [
 ]
 
 { #category : #'tests - env' }
+OSSUnixSubprocessTest >> testInheritSameBytes [
+	self utf8Values , self valuesThatAreNotUtf8Strings do: [ :bytes |
+		self withVariable: 'OSS_TEST' bytes: bytes during: [
+			self assert: (self hexadecimalOf: 'OSS_TEST' from: self newCommand) equals: bytes hex ] ]
+]
+
+{ #category : #'tests - env' }
+OSSUnixSubprocessTest >> testInheritSameBytesWithAnotherVariable [
+	self utf8Values , self valuesThatAreNotUtf8Strings do: [ :bytes |
+		self withVariable: 'OSS_TEST' bytes: bytes during: [
+			| command |
+			command := self newCommand
+				environmentAt: 'WHATEVER' put: 'hello';
+				addAllEnvVariablesFromParentWithoutOverride;
+				yourself.
+			self assert: (self hexadecimalOf: 'OSS_TEST' from: command) equals: bytes hex ] ]
+]
+
+{ #category : #'tests - env' }
+OSSUnixSubprocessTest >> testInheritSameEnvironment [
+	"What env prints is what the vmProcess has: the same entries, in the same order"
+	self withVariable: 'OSS_TEST' bytes: #[ 9 231 9 ] during: [
+		self newCommand
+			command: 'env';
+			arguments: #( '-0' );
+			redirectStdout;
+			runAndWaitPollingEvery: (Delay forMilliseconds: 50) retrievingStreams: true onExitDo: [ :command :outString |
+				self
+					assert: outString asByteArray
+					equals: (ByteArray streamContents: [ :stream |
+						self systemAccessor environmentEntries do: [ :entry | stream nextPutAll: entry; nextPut: 0 ] ]) ] ]
+]
+
+{ #category : #'tests - env' }
 OSSUnixSubprocessTest >> testInheritVarFromEnv [
 	| command | 
 	command := self newCommand
@@ -652,6 +710,14 @@ OSSUnixSubprocessTest >> testSetCustomVariableOutsideShellAndPassedToCommand [
 			self assert: outString trimmed equals: '${WHATEVER}'. 			
 		]
 
+]
+
+{ #category : #'tests - env' }
+OSSUnixSubprocessTest >> testSetVariableToSameString [
+	self utf8Values do: [ :bytes |
+		| command |
+		command := self newCommand environmentAt: 'OSS_TEST' put: bytes utf8Decoded; yourself.
+		self assert: (self hexadecimalOf: 'OSS_TEST' from: command) equals: bytes hex ]
 ]
 
 { #category : #'tests - wait' }
@@ -980,10 +1046,37 @@ OSSUnixSubprocessTest >> testWorkingDirectory [
 ]
 
 { #category : #helpers }
+OSSUnixSubprocessTest >> utf8Values [
+	"Outer tabs, a character that fits in a byte but is not ASCII, and an emoji"
+	^ {
+		#[ 9 49 9 50 9 ].
+		#[ 70 114 97 110 195 167 97 105 115 ].
+		#[ 240 159 146 163 ] }
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> valuesThatAreNotUtf8Strings [
+	"Latin-1, a sequence cut before its end, and a byte order mark, which a decoder skips"
+	^ {
+		#[ 70 114 97 110 231 97 105 115 ].
+		#[ 70 231 ].
+		#[ 239 187 191 65 ] }
+]
+
+{ #category : #helpers }
 OSSUnixSubprocessTest >> withNonAsciiDirectoryDo: aBlock [ 
 	| directory |
 	directory := FileLocator temp / (self class name , '-éoï-' , UUIDGenerator next asString).
 	directory ensureCreateDirectory.
 	[ aBlock cull: directory asFileReference ]
 	ensure: [ directory ensureDeleteAll ]
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> withVariable: aName bytes: aByteArray during: aBlock [
+	"Evaluates aBlock while the environment of the vmProcess holds exactly aByteArray for aName"
+	| name |
+	name := aName asByteArray , #[ 0 ].
+	self primitiveSetenv: name value: aByteArray , #[ 0 ].
+	aBlock ensure: [ self primitiveUnsetenv: name ]
 ]
