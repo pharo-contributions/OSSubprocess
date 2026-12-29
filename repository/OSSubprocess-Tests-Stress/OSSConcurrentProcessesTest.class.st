@@ -4,6 +4,13 @@ Class {
 	#category : 'OSSubprocess-Tests-Stress'
 }
 
+{ #category : #helpers }
+OSSConcurrentProcessesTest >> isCollected: aCommand [
+	"Answers whether aCommand is not a child of the vmProcess any more, not even a zombie"
+
+	^ (OSSVMProcess vmProcess primitiveWaitpid: aCommand pid statusPointer: ExternalAddress new options: 1 "WNOHANG") = -1
+]
+
 { #category : #tests }
 OSSConcurrentProcessesTest >> launchAndWaitForProcessesToFinish: numberOfProcesses [
 
@@ -47,4 +54,26 @@ OSSConcurrentProcessesTest >> test10ProcessEventuallyFinishes [
 OSSConcurrentProcessesTest >> test1ProcessEventuallyFinishes [
 
 	self launchAndWaitForProcessesToFinish: 1
+]
+
+{ #category : #tests }
+OSSConcurrentProcessesTest >> testManyShortProcessesWhileVMPollsForEvents [
+	"The VM polls for external events when it is idle. Here it does so all the time, so children often exit meanwhile."
+
+	| commands poller ended |
+	self timeLimit: 2 minutes.
+	commands := (1 to: 2000) collect: [ :index |
+		self newCommand
+			command: '/bin/sh';
+			arguments: { '-c'. 'exit ' , (index \\ 256) printString };
+			yourself ].
+	ended := Semaphore new.
+	poller := [ [ ProcessorScheduler relinquishProcessorForMicroseconds: 0 ] repeat ] forkAt: Processor userBackgroundPriority.
+	[
+		1 to: 8 do: [ :first |
+			[ [ first to: commands size by: 8 do: [ :index | (commands at: index) runAndWait ] ] ensure: [ ended signal ] ] fork ].
+		8 timesRepeat: [ ended wait ] ] ensure: [ poller terminate ].
+	commands withIndexDo: [ :command :index |
+		self assert: command exitStatusInterpreter exitStatus equals: index \\ 256.
+		self assert: (self isCollected: command) ]
 ]

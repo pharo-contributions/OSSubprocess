@@ -14,6 +14,16 @@ OSSUnixSubprocessTest class >> isAbstract [
 ]
 
 { #category : #helpers }
+OSSUnixSubprocessTest >> assertSignals: aNumber of: aSemaphore [
+	aNumber timesRepeat: [
+		| expired |
+		expired := SystemVersion current major < 12
+			ifTrue: [ aSemaphore waitTimeoutMSecs: 5000 ]
+			ifFalse: [ aSemaphore waitTimeoutMilliseconds: 5000 ].
+		self deny: expired ]
+]
+
+{ #category : #helpers }
 OSSUnixSubprocessTest >> assertStreamsInfoWithPrevious: anObject [ 
 	self assert: self getStreamsInfoForRunningTest equals: anObject
 ]
@@ -35,6 +45,14 @@ OSSUnixSubprocessTest >> hexadecimalOf: aVariableName from: aCommand [
 		shell: '/bin/sh' command: 'printf %s "$', aVariableName, '" | od -An -v -tx1 | tr -d " \n"';
 		redirectStdout;
 		runAndWaitOnExitDo: [ :command :outString | ^ outString ]
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> isAboutToWait: aProcess [
+	"Answers whether the next step of aProcess is the wait of #waitForExit"
+	| context |
+	context := aProcess suspendedContext.
+	^ context selector = #waitForExit and: [ context instructionStream selectorToSendOrSelf = #wait ]
 ]
 
 { #category : #helpers }
@@ -924,6 +942,18 @@ OSSUnixSubprocessTest >> testWaitForExit [
 ]
 
 { #category : #'tests - wait' }
+OSSUnixSubprocessTest >> testWaitForExitFromSeveralProcesses [
+	| command ended |
+	command := self newCommand
+		command: '/bin/sleep';
+		arguments: #( '1' );
+		run.
+	ended := Semaphore new.
+	3 timesRepeat: [ [ command waitForExit. ended signal ] fork ].
+	self assertSignals: 3 of: ended
+]
+
+{ #category : #'tests - wait' }
 OSSUnixSubprocessTest >> testWaitForExitPolling [
 	| command | 
 	
@@ -974,6 +1004,25 @@ OSSUnixSubprocessTest >> testWaitForExitPollingEveryDoing [
 		].
 
 	
+]
+
+{ #category : #'tests - wait' }
+OSSUnixSubprocessTest >> testWaitForExitWhenProcessExitsAtAnyMoment [
+	"The exit comes after the first step of #waitForExit, then after the second one, and so on until it is about to wait"
+	| steps isAboutToWait |
+	steps := 0.
+	[
+		| command waiter ended |
+		command := self newCommand.
+		ended := Semaphore new.
+		waiter := [ command waitForExit. ended signal ] newProcess.
+		steps := steps + 1.
+		steps timesRepeat: [ waiter step ].
+		isAboutToWait := self isAboutToWait: waiter.
+		[ command setExitStatus: 0; processHasExitNotification ] forkAt: Processor activePriority + 1.
+		waiter resume.
+		self assertSignals: 1 of: ended.
+		isAboutToWait ] whileFalse
 ]
 
 { #category : #'tests - wait' }

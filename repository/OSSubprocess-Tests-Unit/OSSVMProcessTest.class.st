@@ -162,3 +162,9 @@ OSSVMProcessTest >> testPruneExitedChildrenAfter [
 	
 	
 ]
+
+{ #category : #tests }
+OSSVMProcessTest >> testSigchldIsNotForwarded [
+	"See OSSVMProcess>>#initializeChildWatcher for the reason"
+	self assert: (self systemAccessor primSemaIndexFor: self systemAccessor primSigChldNumber) equals: 0
+]

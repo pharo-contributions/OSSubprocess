@@ -5,7 +5,7 @@ A process consist at minimun of a program/command to be executed (a Unix binary.
 
 This class also allows you to define streams  (either StandardFileStream or OSSPipe) that will be mapped to the underlying standard streams stdout/stderr/stdin. This way it provides an API for reading and writing from those. In addition, it takes care of opening, closing, cleaning and all the rest of streams operations. 
 
-It also provides code for checking the status or waiting the exit of the OS process. Different strategies are supported (SIGCHLD based or delay polling). See the different methods in the protocol 'running'.' In addition, once the subprocess was started, the subprocess instance is registered in OSSVMProcess which takes care of handling the child death via the childWatcher. 
+It also provides code for checking the status or waiting the exit of the OS process. Different strategies are supported (semaphore based or delay polling). See the different methods in the protocol 'running'.' In addition, once the subprocess was started, the subprocess instance is registered in OSSVMProcess which takes care of handling the child death via the childWatcher. 
 
 Some additional features involved env variable settings (environmentAt:put:) for the child, defining a working directory (#workingDirectory: ), facilities for shell commands, etc.
 
@@ -511,6 +511,18 @@ OSSUnixSubprocess >> environmentAt: aVariableName put: aValue [
 	envVariables at: aVariableName put: aValue
 ]
 
+{ #category : 'waiting' }
+OSSUnixSubprocess >> exitSemaphore [
+	"Answers the semaphore to wait on until this process exits, or nil if it has already exited.
+	The exit status is set in the same critical section, so the exit cannot come unseen between the check and the wait.
+	All the waiters share the semaphore: each one, once awake, must signal it for the next one."
+
+	^ waitPidCriticalSemaphore critical: [
+		exitStatus
+			ifNil: [ mutexForSigchld ifNil: [ mutexForSigchld := Semaphore new ] ]
+			ifNotNil: [ nil ] ]
+]
+
 { #category : 'status' }
 OSSUnixSubprocess >> exitStatus [
 	"Answers the bit field integer representing the exit status exactly as returned from #queryExitStatus (waitpid()). "
@@ -724,10 +736,9 @@ OSSUnixSubprocess >> printOn: aStream [
 { #category : 'status' }
 OSSUnixSubprocess >> processHasExitNotification [
 	"This method is called from the OSSVMProcess when its child watcher detects that this process has
-	exited (via the receive of SIGCHLD) and so it notifies to it (via #updateActiveChildrenAndNotifyDead).
-	We signal mutexForSigchld so that the #runAndWait can now finish.
-	Note that the mutexForSigchld could be nil if the waitForExit API was not used"
-	mutexForSigchld ifNotNil: [ mutexForSigchld signal ]
+	exited, after setting its exit status, so that those who wait with #waitForExit can now finish."
+
+	self releaseWaiters
 ]
 
 { #category : 'status' }
@@ -781,6 +792,19 @@ OSSUnixSubprocess >> redirectStdoutTo: aStream [
 OSSUnixSubprocess >> registerPointer: aPointer [
 	"Register a pointer so that it is free automatically in #freePointers"
 	self pointers add: aPointer
+]
+
+{ #category : 'waiting' }
+OSSUnixSubprocess >> releaseWaiters [
+	"Wakes up all those who wait on the current semaphore. A later wait gets a new one, see #exitSemaphore"
+
+	| semaphore |
+	semaphore := waitPidCriticalSemaphore critical: [
+		| current |
+		current := mutexForSigchld.
+		mutexForSigchld := nil.
+		current ].
+	semaphore ifNotNil: [ semaphore signal ]
 ]
 
 { #category : 'streams' }
@@ -1067,7 +1091,7 @@ OSSUnixSubprocess >> stopWaiting [
 	user custom waiting, this won't work.
 	The wait inside this framework could be done either from #waitForExit with mutexForSigchld or via  #waitForExitPollingEvery:doing:
 	with the delay polling"
-	mutexForSigchld ifNotNil: [ mutexForSigchld signal ].
+	self releaseWaiters.
 	(shouldContinueWaiting = true) ifTrue: [ shouldContinueWaiting := false. ] 
 	
 ]
@@ -1095,10 +1119,8 @@ OSSUnixSubprocess >> terminateOnShutdown [
 
 { #category : 'waiting' }
 OSSUnixSubprocess >> waitForExit [
-	"The waiting in this case is efficient since it is NOT done with a delay polling but using the SIGCHLD handler of OSSVMProcess childWatcher. The childWatcher when received a SIGCHLD will detect the child 
-	that died and will send #processHasExitNotification to such a child. 
-	In #processHasExitNotification the child will signal this 'mutexForSigchld' and hence
-	make the #waitForExit to proceed.  
+	"The waiting in this case is efficient since it is done with a semaphore, which #processHasExitNotification signals
+	once the childWatcher of OSSVMProcess has collected the exit status.
 	
 	IMPORTANT: This kind of waiting could generate a deadlock when the user uses pipes 
 	for mapping standard streams and the child writes a lot of stuff into it. Basically, there is a problem in
@@ -1112,10 +1134,7 @@ OSSUnixSubprocess >> waitForExit [
 	Therefore, use this method (and all its senders) only when using FileStreams for the standard streams, 
 	when not defining standard streams at all, or when you know the command to be executed does not write much in stdout/stderr."
 
-	exitStatus ifNotNil: [ ^ exitStatus ].
-
-	mutexForSigchld := Semaphore new.
-	mutexForSigchld wait. 
+	self exitSemaphore ifNotNil: [ :semaphore | semaphore wait; signal ].
 	^ exitStatus  
 ]
 
@@ -1136,10 +1155,7 @@ OSSUnixSubprocess >> waitForExitPollingEvery: aDelay doing: aClosure [
 	" IMPORTANT: read first the comment of #waitForExit. 
 	
 	This method does NOT use #runAndWait nor #waitForExit. Instead, it does an image-based polling to check status of child process. 
-	Note that the loop does send #queryExitStatus which is the method that indeeds does the waitpid() to check it.
-	This is not strictly necessary because the childWatcher of the OSSVMProcess
-	takes care of capturing SIGCHDL and update exitStatus. 
-	However, as a more reliable solution, we can also check exit status here in case there are missed SIGCHLD or whatever.
+	The loop only reads the exit status: the childWatcher of the OSSVMProcess is the one that collects it.
 	
 	As part of the loop, besides checking the exit status (#queryExitStatus) it also evaluates aClosure
 	
@@ -1191,10 +1207,8 @@ OSSUnixSubprocess >> waitForExitPollingEvery: aDelay retrievingStreams: retrieve
 
 { #category : 'waiting' }
 OSSUnixSubprocess >> waitForExitWithTimeout: aDuration [
-	"The waiting in this case is efficient since it is NOT done with a delay polling but using the SIGCHLD handler of OSSVMProcess childWatcher. The childWatcher when received a SIGCHLD will detect the child 
-	that died and will send #processHasExitNotification to such a child. 
-	In #processHasExitNotification the child will signal this 'mutexForSigchld' and hence
-	make the #waitForExit to proceed.  
+	"The waiting in this case is efficient since it is done with a semaphore, which #processHasExitNotification signals
+	once the childWatcher of OSSVMProcess has collected the exit status.
 	
 	IMPORTANT: This kind of waiting could generate a deadlock when the user uses pipes 
 	for mapping standard streams and the child writes a lot of stuff into it. Basically, there is a problem in
@@ -1208,14 +1222,14 @@ OSSUnixSubprocess >> waitForExitWithTimeout: aDuration [
 	Therefore, use this method (and all its senders) only when using FileStreams for the standard streams, 
 	when not defining standard streams at all, or when you know the command to be executed does not write much in stdout/stderr."
 
-	| expired |
-	exitStatus ifNotNil: [ ^ exitStatus ].
-
-	mutexForSigchld := Semaphore new.
+	| semaphore expired |
+	semaphore := self exitSemaphore ifNil: [ ^ exitStatus ].
 	expired := SystemVersion current major < 12
-		ifTrue: [ mutexForSigchld waitTimeoutMSecs: aDuration asMilliSeconds ]
-		ifFalse: [ mutexForSigchld waitTimeoutMilliseconds: aDuration asMilliSeconds ].
-	expired ifTrue: [ OSSTimeout signal: 'Process not finished after ', aDuration asString ].
+		ifTrue: [ semaphore waitTimeoutMSecs: aDuration asMilliSeconds ]
+		ifFalse: [ semaphore waitTimeoutMilliseconds: aDuration asMilliSeconds ].
+	expired
+		ifTrue: [ OSSTimeout signal: 'Process not finished after ', aDuration asString ]
+		ifFalse: [ semaphore signal ].
 	^ exitStatus  
 ]
 
