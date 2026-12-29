@@ -9,10 +9,7 @@ For the parts that are based on FFI calls, we split each call in two sides. The 
 
 !! Management of dead processes
 
-New processes are created as childs of the current process. The method #waitpidNoHang: is used to query the exit status of processes.
-However, since we use the waitpid() function using WNOHANG, it returns a finished process id that is not necessarily the one that is asked for.
-Becayse of this, the Accessor contains a map of process exit statuses.
-If the asked process is the one returned by waitpid, we return the corresponding exit status, otherwise we store that value in the map for later accesses.
+New processes are created as childs of the current process. OSSVMProcess uses waitpid() to collect the exit status of each child that OSSubprocess started, and only of those.
 "
 Class {
 	#name : 'OSSUnixSystemAccessor',

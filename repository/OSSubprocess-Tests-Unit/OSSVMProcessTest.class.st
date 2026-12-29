@@ -5,6 +5,21 @@ Class {
 }
 
 { #category : #accessing }
+OSSVMProcessTest >> ffiLibraryName [
+	^ LibC
+]
+
+{ #category : #helpers }
+OSSVMProcessTest >> primitivePclose: aStream [
+	^ self ffiCall: #( int pclose ( void* aStream ) )
+]
+
+{ #category : #helpers }
+OSSVMProcessTest >> primitivePopen: aCommand mode: aMode [
+	^ self ffiCall: #( void* popen ( String aCommand , String aMode ) )
+]
+
+{ #category : #accessing }
 OSSVMProcessTest >> runCaseManaged [
 	"testChangeDirWithNonAsciiCharacters test has to download the unicode table that can take some time.
 	Disable test timeout."
@@ -56,6 +71,31 @@ OSSVMProcessTest >> testChangeDirWithNonExistingDir [
 	on: Error
 	do: [ :ex | self assert: (ex printString includesSubstring: 'does not exist') ].
 	self assert: self systemAccessor getcwd equals: oldDir
+]
+
+{ #category : #tests }
+OSSVMProcessTest >> testChildStartedByOtherMeansKeepsItsExitStatus [
+	| command stream |
+	command := self newCommand
+		command: '/bin/sleep';
+		arguments: #( '1' );
+		run.
+	stream := self primitivePopen: 'exit 3' mode: 'r'.
+	command waitForExit.
+	self assert: (self primitivePclose: stream) equals: 3 << 8
+]
+
+{ #category : #tests }
+OSSVMProcessTest >> testChildWhoseExitStatusIsCollectedByOthersCompletes [
+	| command |
+	command := self newCommand
+		command: '/bin/sh';
+		arguments: #( '-c' 'exit 0' );
+		run.
+	OSSVMProcess vmProcess primitiveWaitpid: command pid statusPointer: ExternalAddress new options: 0.
+	command waitForExitWithTimeout: 5 seconds.
+	self assert: command isComplete.
+	self deny: command isSuccess
 ]
 
 { #category : #tests }

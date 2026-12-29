@@ -20,8 +20,7 @@ Class {
 		'sessionID',
 		'mutexForCwd',
 		'sigChldSemaphore',
-		'childWatcher',
-		'earlyFinishedProcesses'
+		'childWatcher'
 	],
 	#classVars : [
 		'VMProcess'
@@ -105,37 +104,31 @@ OSSVMProcess >> allMyChildren [
 ]
 
 { #category : 'child watching' }
+OSSVMProcess >> checkFinishedChild: aSubprocess [
+	"Does a waitpid() with the flag WNOHANG, which answers immediately: 0 if the child still runs, its pid if it has exited.
+	It asks for the pid of aSubprocess and never for any child (-1), because the exit status can be collected only once:
+	the one of a child started by other means belongs to whoever started it.
+
+	http://man7.org/linux/man-pages/man2/waitpid.2.html"
+
+	| statusPointer returnValue |
+	statusPointer := ExternalAddress allocate: systemAccessor sizeOfInt.
+	[
+		returnValue := self primitiveWaitpid: aSubprocess pid statusPointer: statusPointer options: WNOHANG.
+		returnValue = 0 ifTrue: [ ^ self ].
+		aSubprocess setExitStatus: (returnValue = aSubprocess pid
+				ifTrue: [ statusPointer signedLongAt: 1 ]
+				ifFalse: [ self unknownExitStatus ]).
+		aSubprocess processHasExitNotification ]
+			ensure: [ statusPointer free ]
+]
+
+{ #category : 'child watching' }
 OSSVMProcess >> checkFinishedChildren [
-	"Does a waitpid() with the flag WNOHANG which makes the system call to answer immediatly rather than waiting until child has exited. 
-	Answers nil if child has not yet exited or the exit status if it has.
-	
-	http://man7.org/linux/man-pages/man2/waitpid.2.html
-	waitpid man's page is ambiguous with respect of the usage of the WNOHANG option.
-	It looks like waitpid ignores the first argument if WNOHANG is specified, and returns with ANY child process id.
-	This means that, in combination with the previous issue, it may happen that calling waitpid for process X will unregister process Y, what will make fail a subsequent call to waitpid from Y.
-	"
+	"Collects the exit status of each registered child that has finished"
 
-	| waitedChildren childrenSize |
-	"Skip checking if we have no children"
-	waitedChildren := 0.
-	childrenSize := self activeChildren size.
-	[ waitedChildren < childrenSize ]
-		whileTrue: [ | statusPointer |
-			[ | status returnValue |
-			statusPointer := ExternalAddress allocate: systemAccessor sizeOfInt.
-			returnValue := self primitiveWaitpid: -1 statusPointer: statusPointer options: WNOHANG.
-
-			"If return value is 0 then there are no more changes, we can exit"
-			returnValue = 0
-				ifTrue: [ ^ self ].
-
-			"Only throw error in case it is an error other than no childs (represented as return -1 and errno=ECHILD)"
-			returnValue = -1
-				ifTrue: [ systemAccessor perror: 'waitpid()' ].
-			waitedChildren := waitedChildren + 1.
-			status := statusPointer platformLongAt: 1.
-			self updateChildProcessWithId: returnValue withStatus: status ]
-				ensure: [ statusPointer free ] ]
+	(accessProtect critical: [ childProcessList reject: [ :child | child isComplete ] ])
+		do: [ :child | self checkFinishedChild: child ]
 ]
 
 { #category : 'childs management' }
@@ -143,12 +136,6 @@ OSSVMProcess >> childPids [
 
 	^ childProcessList collect: [ :process | process pid ]
 
-]
-
-{ #category : 'accessing' }
-OSSVMProcess >> earlyFinishedProcesses [
-	
-	^ earlyFinishedProcesses ifNil: [ earlyFinishedProcesses := Dictionary new ]
 ]
 
 { #category : 'childs management' }
@@ -323,22 +310,13 @@ OSSVMProcess >> pruneExitedChildrenAfter: size [
 
 { #category : 'childs management' }
 OSSVMProcess >> registerChildProcess: anOSProcess [
-	"Unregister anOSProcess, and trim the child process registry to prevent excessive
+	"Register anOSProcess, and trim the child process registry to prevent excessive
 	accumulation of exited children.
-	
-	If the process finished before this registration, set it the exit status.
-	Otherwise, register it"
+	The process may have finished before this registration: its exit status stays available until #checkFinishedChild:"
 
-	accessProtect critical: [ 
-		self earlyFinishedProcesses
-			at: anOSProcess pid
-			ifPresent: [ :exitStatus |
-				anOSProcess setExitStatus: exitStatus.
-				self earlyFinishedProcesses removeKey: anOSProcess pid ]
-			ifAbsent: [ childProcessList addFirst: anOSProcess ] ].
+	accessProtect critical: [ childProcessList addFirst: anOSProcess ].
 	self pruneExitedChildrenAfter: childListTreshold.
 	^ anOSProcess
-	
 ]
 
 { #category : 'accessing' }
@@ -381,6 +359,14 @@ OSSVMProcess >> systemAccessor [
 	^ systemAccessor 
 ]
 
+{ #category : 'child watching' }
+OSSVMProcess >> unknownExitStatus [
+	"The status of a child that has ended, but whose status someone else collected. The child must still complete,
+	or whoever waits for it would wait forever. It is an exit with 127, what the wait of a shell answers for an unknown child."
+
+	^ 127 << 8
+]
+
 { #category : 'childs management' }
 OSSVMProcess >> unregisterChildProcess: anOSProcess [
 
@@ -389,15 +375,4 @@ OSSVMProcess >> unregisterChildProcess: anOSProcess [
 	accessProtect critical: [childProcessList remove: anOSProcess ifAbsent: [] ].
 	^ anOSProcess
 
-]
-
-{ #category : 'child watching' }
-OSSVMProcess >> updateChildProcessWithId: aChildPid withStatus: status [
-	
-	| childProcess |
-	childProcess := self activeChildren
-		detect: [ :child | child pid = aChildPid ]
-		ifNone: [ ^ self earlyFinishedProcesses at: aChildPid put: status ].
-	childProcess setExitStatus: status.
-	childProcess processHasExitNotification.
 ]
