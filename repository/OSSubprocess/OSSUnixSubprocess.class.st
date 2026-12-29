@@ -60,7 +60,8 @@ Class {
 		'terminateOnShutdown',
 		'workingDirectory',
 		'waitPidCriticalSemaphore',
-		'encoding'
+		'encoding',
+		'waiterCount'
 	],
 	#pools : [
 		'LibCSignalSharedPool'
@@ -515,11 +516,16 @@ OSSUnixSubprocess >> environmentAt: aVariableName put: aValue [
 OSSUnixSubprocess >> exitSemaphore [
 	"Answers the semaphore to wait on until this process exits, or nil if it has already exited.
 	The exit status is set in the same critical section, so the exit cannot come unseen between the check and the wait.
-	All the waiters share the semaphore: each one, once awake, must signal it for the next one."
+	Whoever gets the semaphore waits on it once at most: #releaseWaiters signals it once for each of them."
 
 	^ waitPidCriticalSemaphore critical: [
 		exitStatus
-			ifNil: [ mutexForSigchld ifNil: [ mutexForSigchld := Semaphore new ] ]
+			ifNil: [
+				mutexForSigchld ifNil: [
+					mutexForSigchld := Semaphore new.
+					waiterCount := 0 ].
+				waiterCount := self waiterCount + 1.
+				mutexForSigchld ]
 			ifNotNil: [ nil ] ]
 ]
 
@@ -796,15 +802,13 @@ OSSUnixSubprocess >> registerPointer: aPointer [
 
 { #category : 'waiting' }
 OSSUnixSubprocess >> releaseWaiters [
-	"Wakes up all those who wait on the current semaphore. A later wait gets a new one, see #exitSemaphore"
+	"Wakes up all those who wait on the current semaphore. A later wait gets a new one, see #exitSemaphore.
+	Each one has its own signal, so that none depends on another one, which may be terminated or get no processor time."
 
-	| semaphore |
-	semaphore := waitPidCriticalSemaphore critical: [
-		| current |
-		current := mutexForSigchld.
-		mutexForSigchld := nil.
-		current ].
-	semaphore ifNotNil: [ semaphore signal ]
+	waitPidCriticalSemaphore critical: [
+		mutexForSigchld ifNotNil: [ :semaphore |
+			self waiterCount timesRepeat: [ semaphore signal ].
+			mutexForSigchld := nil ] ]
 ]
 
 { #category : 'streams' }
@@ -1134,7 +1138,7 @@ OSSUnixSubprocess >> waitForExit [
 	Therefore, use this method (and all its senders) only when using FileStreams for the standard streams, 
 	when not defining standard streams at all, or when you know the command to be executed does not write much in stdout/stderr."
 
-	self exitSemaphore ifNotNil: [ :semaphore | semaphore wait; signal ].
+	self exitSemaphore ifNotNil: [ :semaphore | semaphore wait ].
 	^ exitStatus  
 ]
 
@@ -1227,10 +1231,15 @@ OSSUnixSubprocess >> waitForExitWithTimeout: aDuration [
 	expired := SystemVersion current major < 12
 		ifTrue: [ semaphore waitTimeoutMSecs: aDuration asMilliSeconds ]
 		ifFalse: [ semaphore waitTimeoutMilliseconds: aDuration asMilliSeconds ].
-	expired
-		ifTrue: [ OSSTimeout signal: 'Process not finished after ', aDuration asString ]
-		ifFalse: [ semaphore signal ].
+	expired ifTrue: [ OSSTimeout signal: 'Process not finished after ', aDuration asString ].
 	^ exitStatus  
+]
+
+{ #category : 'waiting' }
+OSSUnixSubprocess >> waiterCount [
+	"A semaphore that a version without this count created has one waiter"
+
+	^ waiterCount ifNil: [ 1 ]
 ]
 
 { #category : 'settings' }

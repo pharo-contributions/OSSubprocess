@@ -942,6 +942,22 @@ OSSUnixSubprocessTest >> testWaitForExit [
 ]
 
 { #category : #'tests - wait' }
+OSSUnixSubprocessTest >> testWaitForExitDoesNotDependOnOtherWaiters [
+	"Those who waited first get no processor time after the exit, and are then terminated"
+	| command waits firstWaiters otherWaiters |
+	command := self newCommand.
+	waits := {
+		[ command waitForExit ].
+		[ command waitForExitWithTimeout: 10 seconds ] }.
+	firstWaiters := waits collect: [ :wait | wait forkAt: Processor userBackgroundPriority ].
+	(Delay forMilliseconds: 100) wait.
+	otherWaiters := waits collect: [ :wait | wait forkAt: Processor activePriority + 1 ].
+	command setExitStatus: 0; processHasExitNotification.
+	firstWaiters do: [ :waiter | waiter terminate ].
+	otherWaiters do: [ :waiter | self assert: waiter isTerminated ]
+]
+
+{ #category : #'tests - wait' }
 OSSUnixSubprocessTest >> testWaitForExitFromSeveralProcesses [
 	| command ended |
 	command := self newCommand
