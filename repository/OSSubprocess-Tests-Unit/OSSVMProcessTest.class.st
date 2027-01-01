@@ -161,6 +161,35 @@ OSSVMProcessTest >> testInitializeChildren [
 ]
 
 { #category : #tests }
+OSSVMProcessTest >> testIsRunningKeepsExitStatus [
+	"The exit status can be collected only once, so the question must not take it from whoever waits"
+	| command |
+	command := self newCommand
+		command: '/bin/sh';
+		arguments: #( '-c' 'sleep 1; exit 3' );
+		run.
+	self assert: command isRunning.
+	[ command isRunning ] whileTrue.
+	command waitForExitWithTimeout: 5 seconds.
+	self assert: command exitStatusInterpreter exitStatus equals: 3
+]
+
+{ #category : #tests }
+OSSVMProcessTest >> testIsRunningOfChildFromPreviousSession [
+	"At startup, a new vmProcess replaces the previous one and has no children"
+	| command |
+	command := self newCommand
+		command: '/bin/sleep';
+		arguments: #( '1' );
+		run.
+	self assert: command isRunning.
+	OSSVMProcess vmProcess unregisterChildProcess: command.
+	self deny: command isRunning.
+	self deny: command isComplete.
+	command waitForExitWithTimeout: 5 seconds
+]
+
+{ #category : #tests }
 OSSVMProcessTest >> testPruneExitedChildrenAfter [
 	| command | 
 	OSSVMProcess vmProcess initializeAllMyChildren. 

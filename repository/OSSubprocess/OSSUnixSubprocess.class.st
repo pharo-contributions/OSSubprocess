@@ -633,8 +633,12 @@ OSSUnixSubprocess >> isComplete [
 
 { #category : 'status' }
 OSSUnixSubprocess >> isRunning [
-	"Answers whether the process is still running or not (to our best knowledge)"
-	^ pid notNil and: [ self isComplete not ]
+	"Answers whether the process is still running or not (to our best knowledge).
+	Do not ask waitpid() here: it answers the exit status only once, and the child watcher needs it."
+
+	^ pid notNil and: [
+		self isComplete not and: [
+			OSSVMProcess vmProcess includesChildPid: pid ] ]
 ]
 
 { #category : 'status' }

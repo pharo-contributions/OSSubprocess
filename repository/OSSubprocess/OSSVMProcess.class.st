@@ -95,10 +95,10 @@ OSSVMProcess class >> vmProcess [
 
 { #category : 'childs management' }
 OSSVMProcess >> activeChildren [
-	"Answer child processes which are currently believed to be running."
+	"Answer child processes which are currently believed to be running.
+	The children are asked outside of the critical section, because #isRunning enters it too."
 
-	^ accessProtect critical: [ childProcessList select: [ :process | process isRunning ] ].
-
+	^ (accessProtect critical: [ childProcessList copy ]) select: [ :process | process isRunning ]
 ]
 
 { #category : 'childs management' }
@@ -179,6 +179,13 @@ OSSVMProcess >> finalizePreviousSession [
 	of the loop it won't do the queryExitStatus. So we may still 	have this
 	problem in image startup. So just in case we run it too in the startup code."
 	self activeChildren do: [ :each | each stopWaiting ]
+]
+
+{ #category : 'childs management' }
+OSSVMProcess >> includesChildPid: aPid [
+	"Answers whether aPid is a registered child. Those of a previous session of the image are not."
+
+	^ accessProtect critical: [ childProcessList anySatisfy: [ :process | process pid = aPid ] ]
 ]
 
 { #category : 'initialize - release' }
@@ -290,7 +297,8 @@ OSSVMProcess >> pid [
 
 { #category : 'child watching' }
 OSSVMProcess >> primitiveWaitpid: aProcessId statusPointer: statusPointer options: optionBits [
-	
+	"See: https://linux.die.net/man/2/waitpid"
+
 	^ self ffiCall: #( int waitpid(int aProcessId, void* statusPointer, int optionBits) )
 ]
 
