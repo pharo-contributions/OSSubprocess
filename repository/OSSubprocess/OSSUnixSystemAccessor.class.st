@@ -9,10 +9,7 @@ For the parts that are based on FFI calls, we split each call in two sides. The 
 
 !! Management of dead processes
 
-New processes are created as childs of the current process. The method #waitpidNoHang: is used to query the exit status of processes.
-However, since we use the waitpid() function using WNOHANG, it returns a finished process id that is not necessarily the one that is asked for.
-Becayse of this, the Accessor contains a map of process exit statuses.
-If the asked process is the one returned by waitpid, we return the corresponding exit status, otherwise we store that value in the map for later accesses.
+New processes are created as childs of the current process. OSSVMProcess uses waitpid() to collect the exit status of each child that OSSubprocess started, and only of those.
 "
 Class {
 	#name : 'OSSUnixSystemAccessor',
@@ -61,6 +58,27 @@ OSSUnixSystemAccessor >> closeFileDescriptor: aFileDescription [
 	(returnValue = -1) ifTrue:  [ self perror: 'close()' ].
 	^ returnValue
 
+]
+
+{ #category : 'environment' }
+OSSUnixSystemAccessor >> environ [
+	"Answers the address of the environment of the vmProcess: a C array of pointers to KEY=VALUE strings, which ends with a NULL"
+	^ (ExternalAddress loadSymbol: 'environ' from: LibC) pointerAt: 1
+]
+
+{ #category : 'environment' }
+OSSUnixSystemAccessor >> environmentEntries [
+	"Answers the KEY=VALUE entries of the environment of the vmProcess, each as the bytes that the OS holds.
+	They are not decoded, because the OS does not require them to be valid in any encoding."
+	| environ |
+	environ := self environ.
+	environ isNull ifTrue: [ ^ #() ].
+	^ Array streamContents: [ :entries |
+		| offset entry |
+		offset := 1.
+		[ (entry := environ pointerAt: offset) isNull ] whileFalse: [
+			entries nextPut: entry bytesFromCString.
+			offset := offset + self sizeOfPointer ] ]
 ]
 
 { #category : 'files' }

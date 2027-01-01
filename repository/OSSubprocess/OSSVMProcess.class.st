@@ -5,7 +5,7 @@ OSSVMProcess can answer some information about the OS process running the VM, su
 
 Another important task of this class is to keep track of all the launched children processes (instances of OSSUnixSubprocess). Whenever a process is started it's registered in OSSVMProcess and unregister in certain scenarios (see senders of #unregisterChildProcess:). We keep a  list of all our children, and ocasionally prune all those that have already been exited. 
 
-This class takes care of running what we call the ""child watcher"" which is basically a way to monitor children status and collect exit code when they finish. This also  guarantees not to let zombies process (a child whose parent did not collected child exit status). Basically, we use a SIGCHLD handler to capture  a child death. For more details, see method #initializeChildWatcher.
+This class takes care of running what we call the ""child watcher"" which is basically a way to monitor children status and collect exit code when they finish. This also  guarantees not to let zombies process (a child whose parent did not collected child exit status). It asks for the exit status of our children while some of them run, and does nothing otherwise. For more details, see method #initializeChildWatcher.
  
 "
 Class {
@@ -21,7 +21,8 @@ Class {
 		'mutexForCwd',
 		'sigChldSemaphore',
 		'childWatcher',
-		'earlyFinishedProcesses'
+		'childRegistered',
+		'uncollectedChildren'
 	],
 	#classVars : [
 		'VMProcess'
@@ -36,6 +37,8 @@ Class {
 
 { #category : 'initialize - release' }
 OSSVMProcess class >> initialize [
+	"Loading this version over one that forwarded SIGCHLD must run this again: it ends the watcher and the forwarding
+	of that version. See #initializeChildWatcher for the reason"
 
 	self initializeVMProcessInstance.
 	SessionManager default registerToolClassNamed: self name
@@ -92,10 +95,10 @@ OSSVMProcess class >> vmProcess [
 
 { #category : 'childs management' }
 OSSVMProcess >> activeChildren [
-	"Answer child processes which are currently believed to be running."
+	"Answer child processes which are currently believed to be running.
+	The children are asked outside of the critical section, because #isRunning enters it too."
 
-	^ accessProtect critical: [ childProcessList select: [ :process | process isRunning ] ].
-
+	^ (accessProtect critical: [ childProcessList copy ]) select: [ :process | process isRunning ]
 ]
 
 { #category : 'childs management' }
@@ -105,37 +108,36 @@ OSSVMProcess >> allMyChildren [
 ]
 
 { #category : 'child watching' }
+OSSVMProcess >> checkFinishedChild: aSubprocess pid: aPid [
+	"Answers whether the child aPid, which aSubprocess started, has finished. If so, collects its exit status.
+	Does a waitpid() with the flag WNOHANG, which answers immediately: 0 if the child still runs, its pid if it has exited.
+	It asks for aPid and never for any child (-1), because the exit status can be collected only once:
+	the one of a child started by other means belongs to whoever started it.
+
+	http://man7.org/linux/man-pages/man2/waitpid.2.html"
+
+	| statusPointer returnValue |
+	statusPointer := ExternalAddress allocate: systemAccessor sizeOfInt.
+	[
+		returnValue := self primitiveWaitpid: aPid statusPointer: statusPointer options: WNOHANG.
+		returnValue = 0 ifTrue: [ ^ false ].
+		"After a second run, aSubprocess is about its new child, and nobody asks for the status of the previous one"
+		(aSubprocess pid = aPid and: [ aSubprocess isComplete not ]) ifTrue: [
+			aSubprocess setExitStatus: (returnValue = aPid
+					ifTrue: [ statusPointer signedLongAt: 1 ]
+					ifFalse: [ self unknownExitStatus ]).
+			aSubprocess processHasExitNotification ] ]
+			ensure: [ statusPointer free ].
+	^ true
+]
+
+{ #category : 'child watching' }
 OSSVMProcess >> checkFinishedChildren [
-	"Does a waitpid() with the flag WNOHANG which makes the system call to answer immediatly rather than waiting until child has exited. 
-	Answers nil if child has not yet exited or the exit status if it has.
-	
-	http://man7.org/linux/man-pages/man2/waitpid.2.html
-	waitpid man's page is ambiguous with respect of the usage of the WNOHANG option.
-	It looks like waitpid ignores the first argument if WNOHANG is specified, and returns with ANY child process id.
-	This means that, in combination with the previous issue, it may happen that calling waitpid for process X will unregister process Y, what will make fail a subsequent call to waitpid from Y.
-	"
+	"Collects the exit status of each child that has finished"
 
-	| waitedChildren childrenSize |
-	"Skip checking if we have no children"
-	waitedChildren := 0.
-	childrenSize := self activeChildren size.
-	[ waitedChildren < childrenSize ]
-		whileTrue: [ | statusPointer |
-			[ | status returnValue |
-			statusPointer := ExternalAddress allocate: systemAccessor sizeOfInt.
-			returnValue := self primitiveWaitpid: -1 statusPointer: statusPointer options: WNOHANG.
-
-			"If return value is 0 then there are no more changes, we can exit"
-			returnValue = 0
-				ifTrue: [ ^ self ].
-
-			"Only throw error in case it is an error other than no childs (represented as return -1 and errno=ECHILD)"
-			returnValue = -1
-				ifTrue: [ systemAccessor perror: 'waitpid()' ].
-			waitedChildren := waitedChildren + 1.
-			status := statusPointer platformLongAt: 1.
-			self updateChildProcessWithId: returnValue withStatus: status ]
-				ensure: [ statusPointer free ] ]
+	(accessProtect critical: [ self uncollectedChildren copy ]) do: [ :each |
+		(self checkFinishedChild: each value pid: each key) ifTrue: [
+			accessProtect critical: [ self uncollectedChildren remove: each ] ] ]
 ]
 
 { #category : 'childs management' }
@@ -143,12 +145,6 @@ OSSVMProcess >> childPids [
 
 	^ childProcessList collect: [ :process | process pid ]
 
-]
-
-{ #category : 'accessing' }
-OSSVMProcess >> earlyFinishedProcesses [
-	
-	^ earlyFinishedProcesses ifNil: [ earlyFinishedProcesses := Dictionary new ]
 ]
 
 { #category : 'childs management' }
@@ -173,6 +169,7 @@ OSSVMProcess >> finalizePreviousSession [
 	childWatcher ifNotNil: [
 		childWatcher isTerminated ifFalse: [ childWatcher terminate ].
 		childWatcher := nil ].
+	"Only an instance created by a version that forwarded SIGCHLD has this semaphore"
 	sigChldSemaphore ifNotNil: [
 		self systemAccessor restoreSigChld.
 		sigChldSemaphore := nil ].
@@ -186,8 +183,9 @@ OSSVMProcess >> finalizePreviousSession [
 
 { #category : 'childs management' }
 OSSVMProcess >> includesChildPid: aPid [
+	"Answers whether aPid is a registered child. Those of a previous session of the image are not."
 
-	^ childProcessList anySatisfy: [ :process | process pid = aPid ]
+	^ accessProtect critical: [ childProcessList anySatisfy: [ :process | process pid = aPid ] ]
 ]
 
 { #category : 'initialize - release' }
@@ -203,7 +201,7 @@ OSSVMProcess >> initialize [
 	pid := systemAccessor getPid.
 	childListTreshold := 20. "Once child list gets bigger than this number, we delete all exited processes"
 	self initializeSessionID.
-	self initializeSignalHandlers.
+	childRegistered := Semaphore new.
 	self initializeChildWatcher.
 ]
 
@@ -218,26 +216,20 @@ OSSVMProcess >> initializeAllMyChildren [
 
 { #category : 'child watching' }
 OSSVMProcess >> initializeChildWatcher [
-	"This is a process which waits for the death of a child processes. Use SIGCHLD events rather than a Delay to poll."
+	"This is a process which waits for the death of the child processes. It polls while a child runs,
+	and otherwise waits until a child is registered.
 
-	| processSynchronizationDelay |
-	processSynchronizationDelay := Delay forMilliseconds: 30.
+	Do not use SIGCHLD events rather than a Delay to poll. The VM forwards a signal to a semaphore from the signal handler,
+	which takes a lock that the VM also takes each time it waits for external events. When the signal comes while the VM
+	holds that lock, the whole VM waits forever: no Delay ends, and no exit status is collected."
+
+	| pollingDelay |
+	pollingDelay := Delay forMilliseconds: 30.
 	childWatcher ifNil: [
 		childWatcher := [ [
-			"OSProcess authors suspected that there were various ways in which OS signals
-			could be missed under conditions of heavy load. For that reason, we use
-			#waitTimeoutMSecs: with the semaphore, so that if a signal is missed,
-			we time out and rescan occasionally anyway (#updateActiveChildrenAndNotifyDead
-			sends queryExitStatus which sends waitpid() )"
-			
-			SystemVersion current major < 12 ifTrue: [
-				self sigChldSemaphore waitTimeoutMSecs: 1000
-			] ifFalse: [
-				self sigChldSemaphore waitTimeoutMilliseconds: 1000
-			].
-
-			processSynchronizationDelay wait. "Avoids lost signals in heavy process switching"
-		 	self checkFinishedChildren ] repeat
+			[ accessProtect critical: [ self uncollectedChildren isEmpty ] ] whileTrue: [ childRegistered wait ].
+			self checkFinishedChildren.
+			pollingDelay wait ] repeat
 		] newProcess priority: Processor highIOPriority.
 
 		childWatcher resume.
@@ -256,24 +248,6 @@ OSSVMProcess >> initializeSessionID [
 	oldFile := OldStandardFileStream oldFileNamed: Smalltalk image imagePath.
 	sessionID := oldFile basicFileID copy first: (self systemAccessor sizeOfInt).
 	oldFile close.
-]
-
-{ #category : 'initialize - release' }
-OSSVMProcess >> initializeSignalHandlers [
-	"#sigChldSemaphore will lazily create and register the semaphore if needed"
-	self sigChldSemaphore.
-	
-]
-
-{ #category : 'child watching' }
-OSSVMProcess >> isChildRunning: childPid [
-	"Use waitpid with WNOHANG option to know if the child process is running. 
-	See: https://man7.org/linux/man-pages/man3/wait.3p.html"
-
-	^ (self
-			primitiveWaitpid: childPid
-			statusPointer: nil
-			options: WNOHANG) = 0
 ]
 
 { #category : 'cwd' }
@@ -341,22 +315,16 @@ OSSVMProcess >> pruneExitedChildrenAfter: size [
 
 { #category : 'childs management' }
 OSSVMProcess >> registerChildProcess: anOSProcess [
-	"Unregister anOSProcess, and trim the child process registry to prevent excessive
+	"Register anOSProcess, and trim the child process registry to prevent excessive
 	accumulation of exited children.
-	
-	If the process finished before this registration, set it the exit status.
-	Otherwise, register it"
+	The process may have finished before this registration: its exit status stays available until #checkFinishedChildren"
 
-	accessProtect critical: [ 
-		self earlyFinishedProcesses
-			at: anOSProcess pid
-			ifPresent: [ :exitStatus |
-				anOSProcess setExitStatus: exitStatus.
-				self earlyFinishedProcesses removeKey: anOSProcess pid ]
-			ifAbsent: [ childProcessList addFirst: anOSProcess ] ].
+	accessProtect critical: [
+		self uncollectedChildren add: anOSProcess pid -> anOSProcess.
+		childProcessList addFirst: anOSProcess ].
+	childRegistered signal.
 	self pruneExitedChildrenAfter: childListTreshold.
 	^ anOSProcess
-	
 ]
 
 { #category : 'accessing' }
@@ -384,19 +352,37 @@ OSSVMProcess >> shutDown: quitting [
 	quitting ifTrue: [ self activeChildren do: [ :each | each shutDown: quitting ] ].
 ]
 
-{ #category : 'child watching' }
-OSSVMProcess >> sigChldSemaphore [
-	"Answer the value of sigChldSemaphore.
-	If nil, then register and create a semaphore to be signaled upon SIGCHLD.
-	See #forwardSigChld for more details. "
-
-	^ sigChldSemaphore ifNil: [sigChldSemaphore := self systemAccessor forwardSigChld].
-
-]
-
 { #category : 'accessing' }
 OSSVMProcess >> systemAccessor [
 	^ systemAccessor 
+]
+
+{ #category : 'child watching' }
+OSSVMProcess >> uncollectedChildren [
+	"Answers the children whose exit status was not collected yet, as associations from a pid to its OSSUnixSubprocess,
+	which has another pid after a second run. Send this only while holding accessProtect.
+	It is lazy because an update of the code keeps the live vmProcess, whose children may still run."
+
+	^ uncollectedChildren ifNil: [
+		uncollectedChildren := childProcessList
+			reject: [ :child | child isComplete ]
+			thenCollect: [ :child | child pid -> child ] ]
+]
+
+{ #category : 'child watching' }
+OSSVMProcess >> unfinishedChildren [
+	"Answers the registered children whose exit status was not collected yet.
+	The child watcher of an earlier version sends this. It goes on running after this version is loaded over that one."
+
+	^ accessProtect critical: [ childProcessList reject: [ :child | child isComplete ] ]
+]
+
+{ #category : 'child watching' }
+OSSVMProcess >> unknownExitStatus [
+	"The status of a child that has ended, but whose status someone else collected. The child must still complete,
+	or whoever waits for it would wait forever. It is an exit with 127, what the wait of a shell answers for an unknown child."
+
+	^ 127 << 8
 ]
 
 { #category : 'childs management' }
@@ -407,15 +393,4 @@ OSSVMProcess >> unregisterChildProcess: anOSProcess [
 	accessProtect critical: [childProcessList remove: anOSProcess ifAbsent: [] ].
 	^ anOSProcess
 
-]
-
-{ #category : 'child watching' }
-OSSVMProcess >> updateChildProcessWithId: aChildPid withStatus: status [
-	
-	| childProcess |
-	childProcess := self activeChildren
-		detect: [ :child | child pid = aChildPid ]
-		ifNone: [ ^ self earlyFinishedProcesses at: aChildPid put: status ].
-	childProcess setExitStatus: status.
-	childProcess processHasExitNotification.
 ]

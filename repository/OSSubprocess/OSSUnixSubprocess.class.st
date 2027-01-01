@@ -5,7 +5,7 @@ A process consist at minimun of a program/command to be executed (a Unix binary.
 
 This class also allows you to define streams  (either StandardFileStream or OSSPipe) that will be mapped to the underlying standard streams stdout/stderr/stdin. This way it provides an API for reading and writing from those. In addition, it takes care of opening, closing, cleaning and all the rest of streams operations. 
 
-It also provides code for checking the status or waiting the exit of the OS process. Different strategies are supported (SIGCHLD based or delay polling). See the different methods in the protocol 'running'.' In addition, once the subprocess was started, the subprocess instance is registered in OSSVMProcess which takes care of handling the child death via the childWatcher. 
+It also provides code for checking the status or waiting the exit of the OS process. Different strategies are supported (semaphore based or delay polling). See the different methods in the protocol 'running'.' In addition, once the subprocess was started, the subprocess instance is registered in OSSVMProcess which takes care of handling the child death via the childWatcher. 
 
 Some additional features involved env variable settings (environmentAt:put:) for the child, defining a working directory (#workingDirectory: ), facilities for shell commands, etc.
 
@@ -60,7 +60,8 @@ Class {
 		'terminateOnShutdown',
 		'workingDirectory',
 		'waitPidCriticalSemaphore',
-		'encoding'
+		'encoding',
+		'waiterCount'
 	],
 	#pools : [
 		'LibCSignalSharedPool'
@@ -168,8 +169,8 @@ OSSUnixSubprocess >> buildPrimitiveEnvArgument [
 	"Builds the whole env argument as expected by posix_spawn(), taking into account the variables
 	defined by the API #environmentAt:put:"
 	| envPointer |
-	"By default, if none variable was set, we add all the ones existing in parent"
-	envVariables isEmpty ifTrue: [ self addAllEnvVariablesFromParentWithoutOverride ].
+	"By default, if none variable was set, the child gets the environment of the parent as it is"
+	envVariables isEmpty ifTrue: [ ^ self systemAccessor environ ].
 	"The +1 is because we will have a NULL at the end"
 	envPointer := ExternalAddress allocate: (envVariables keys size + 1) * self systemAccessor sizeOfPointer.
 	self registerPointer: envPointer.
@@ -274,18 +275,17 @@ OSSUnixSubprocess >> collectEnvVariablesPointersInto: aPointer [
 	"Creates the pair of KEY=VALUE string, allocating the memory and adding a null terminated char to each of the env.
 	Each processed pair of KEY=VALUE is added to aPointer. "
 	envVariables keys withIndexDo: [ :aKey :index |
-		| string pointer | 
-		string := aKey trimmed , '=', (envVariables at: aKey) trimmed. 
+		| bytes pointer | 
+		bytes := (self encodeEnvString: aKey) , '=' asByteArray , (self encodeEnvString: (envVariables at: aKey)).
 		"The +1 is because string must be NULL terminated"
-		pointer := ExternalAddress allocate: string size + 1.
+		pointer := ExternalAddress allocate: bytes size + 1.
 		self registerPointer: pointer.
-		LibC memCopy: string to: pointer size: string size.
-		pointer uint8AtOffset: string size put: 0. "string terminating null char"
+		LibC memCopy: bytes to: pointer size: bytes size.
+		pointer uint8AtOffset: bytes size put: 0. "string terminating null char"
 		aPointer platformUnsignedLongAt: ((index - 1) * self systemAccessor sizeOfPointer) + 1 put: pointer value
 	].
 	"The array of pointers also needs to finish with a NULL"
 	aPointer platformUnsignedLongAt: (envVariables keys size * self systemAccessor sizeOfPointer) + 1 put: 0
-
 ]
 
 { #category : 'settings' }
@@ -321,6 +321,19 @@ OSSUnixSubprocess >> createMissingStandardStreams: aBoolean [
 	
 ]
 
+{ #category : 'env building' }
+OSSUnixSubprocess >> decodeEnvBytes: aByteArray [
+	"Answers the string for aByteArray, or aByteArray itself when that string would not give the same bytes back:
+	the OS accepts any bytes, and the child must get the same ones."
+	| string |
+	string := [ aByteArray decodeWith: encoding ]
+		on: ZnCharacterEncodingError
+		do: [ ^ aByteArray ].
+	^ (string encodeWith: encoding) = aByteArray
+		ifTrue: [ string ]
+		ifFalse: [ aByteArray ]
+]
+
 { #category : 'accessing' }
 OSSUnixSubprocess >> defaultEncoding [ 
 	^ OSPlatform current defaultEncoding 
@@ -328,8 +341,19 @@ OSSUnixSubprocess >> defaultEncoding [
 
 { #category : 'env building' }
 OSSUnixSubprocess >> defaultEnvVariablesDictionary [
-	"Get all the env vars inherit from the vmProcess as a dictionary"
-	^ Smalltalk os environment asDictionary
+	"Get all the env vars inherit from the vmProcess as a dictionary.
+	Names and values are strings, except those that the encoding cannot represent, which are byte arrays."
+	| variables |
+	variables := Dictionary new.
+	self systemAccessor environmentEntries do: [ :entry |
+		| separator |
+		separator := entry indexOf: $= asInteger.
+		"As getenv() does, ignore what has no separator and keep the first of two entries with the same name"
+		separator > 0 ifTrue: [
+			variables
+				at: (self decodeEnvBytes: (entry first: separator - 1))
+				ifAbsentPut: [ self decodeEnvBytes: (entry allButFirst: separator) ] ] ].
+	^ variables
 ]
 
 { #category : 'settings' }
@@ -459,6 +483,14 @@ OSSUnixSubprocess >> destroyPosixSpawnFileActionsT [
 	].
 ]
 
+{ #category : 'env building' }
+OSSUnixSubprocess >> encodeEnvString: aStringOrByteArray [
+	"Answers the bytes to give to the child. See #decodeEnvBytes: for when they are already bytes."
+	^ aStringOrByteArray isString
+		ifTrue: [ aStringOrByteArray encodeWith: encoding ]
+		ifFalse: [ aStringOrByteArray ]
+]
+
 { #category : 'settings' }
 OSSUnixSubprocess >> encoding: anEncoder [
 	"Specify the encoder to use to encode/decode Strings given to/retrieved from the process.
@@ -478,6 +510,23 @@ OSSUnixSubprocess >> environmentAt: aVariableName put: aValue [
 	(aVariableName isString and: [ aValue isString ])
 		ifFalse: [ self error: 'Variable names and values must be strings' ].
 	envVariables at: aVariableName put: aValue
+]
+
+{ #category : 'waiting' }
+OSSUnixSubprocess >> exitSemaphore [
+	"Answers the semaphore to wait on until this process exits, or nil if it has already exited.
+	The exit status is set in the same critical section, so the exit cannot come unseen between the check and the wait.
+	Whoever gets the semaphore waits on it once at most: #releaseWaiters signals it once for each of them."
+
+	^ waitPidCriticalSemaphore critical: [
+		exitStatus
+			ifNil: [
+				mutexForSigchld ifNil: [
+					mutexForSigchld := Semaphore new.
+					waiterCount := 0 ].
+				waiterCount := self waiterCount + 1.
+				mutexForSigchld ]
+			ifNotNil: [ nil ] ]
 ]
 
 { #category : 'status' }
@@ -570,6 +619,8 @@ OSSUnixSubprocess >> internalRun [
 		
 	"Pid is of type pid_t, which is mostly 32bits even in 64bit platforms"
 	pid := pidtPointer unsignedLongAt: 1.
+	"A second run has its own exit status"
+	exitStatus := nil.
 	OSSVMProcess vmProcess registerChildProcess: self.
 	
 ]
@@ -582,11 +633,12 @@ OSSUnixSubprocess >> isComplete [
 
 { #category : 'status' }
 OSSUnixSubprocess >> isRunning [
-	"Answers whether the process is still running or not (to our best knowledge)"
+	"Answers whether the process is still running or not (to our best knowledge).
+	Do not ask waitpid() here: it answers the exit status only once, and the child watcher needs it."
 
 	^ pid notNil and: [
 		self isComplete not and: [
-			OSSVMProcess vmProcess isChildRunning: pid ] ]
+			OSSVMProcess vmProcess includesChildPid: pid ] ]
 ]
 
 { #category : 'status' }
@@ -696,10 +748,9 @@ OSSUnixSubprocess >> printOn: aStream [
 { #category : 'status' }
 OSSUnixSubprocess >> processHasExitNotification [
 	"This method is called from the OSSVMProcess when its child watcher detects that this process has
-	exited (via the receive of SIGCHLD) and so it notifies to it (via #updateActiveChildrenAndNotifyDead).
-	We signal mutexForSigchld so that the #runAndWait can now finish.
-	Note that the mutexForSigchld could be nil if the waitForExit API was not used"
-	mutexForSigchld ifNotNil: [ mutexForSigchld signal ]
+	exited, after setting its exit status, so that those who wait with #waitForExit can now finish."
+
+	self releaseWaiters
 ]
 
 { #category : 'status' }
@@ -753,6 +804,17 @@ OSSUnixSubprocess >> redirectStdoutTo: aStream [
 OSSUnixSubprocess >> registerPointer: aPointer [
 	"Register a pointer so that it is free automatically in #freePointers"
 	self pointers add: aPointer
+]
+
+{ #category : 'waiting' }
+OSSUnixSubprocess >> releaseWaiters [
+	"Wakes up all those who wait on the current semaphore. A later wait gets a new one, see #exitSemaphore.
+	Each one has its own signal, so that none depends on another one, which may be terminated or get no processor time."
+
+	waitPidCriticalSemaphore critical: [
+		mutexForSigchld ifNotNil: [ :semaphore |
+			self waiterCount timesRepeat: [ semaphore signal ].
+			mutexForSigchld := nil ] ]
 ]
 
 { #category : 'streams' }
@@ -1039,7 +1101,7 @@ OSSUnixSubprocess >> stopWaiting [
 	user custom waiting, this won't work.
 	The wait inside this framework could be done either from #waitForExit with mutexForSigchld or via  #waitForExitPollingEvery:doing:
 	with the delay polling"
-	mutexForSigchld ifNotNil: [ mutexForSigchld signal ].
+	self releaseWaiters.
 	(shouldContinueWaiting = true) ifTrue: [ shouldContinueWaiting := false. ] 
 	
 ]
@@ -1067,10 +1129,8 @@ OSSUnixSubprocess >> terminateOnShutdown [
 
 { #category : 'waiting' }
 OSSUnixSubprocess >> waitForExit [
-	"The waiting in this case is efficient since it is NOT done with a delay polling but using the SIGCHLD handler of OSSVMProcess childWatcher. The childWatcher when received a SIGCHLD will detect the child 
-	that died and will send #processHasExitNotification to such a child. 
-	In #processHasExitNotification the child will signal this 'mutexForSigchld' and hence
-	make the #waitForExit to proceed.  
+	"The waiting in this case is efficient since it is done with a semaphore, which #processHasExitNotification signals
+	once the childWatcher of OSSVMProcess has collected the exit status.
 	
 	IMPORTANT: This kind of waiting could generate a deadlock when the user uses pipes 
 	for mapping standard streams and the child writes a lot of stuff into it. Basically, there is a problem in
@@ -1084,10 +1144,7 @@ OSSUnixSubprocess >> waitForExit [
 	Therefore, use this method (and all its senders) only when using FileStreams for the standard streams, 
 	when not defining standard streams at all, or when you know the command to be executed does not write much in stdout/stderr."
 
-	exitStatus ifNotNil: [ ^ exitStatus ].
-
-	mutexForSigchld := Semaphore new.
-	mutexForSigchld wait. 
+	self exitSemaphore ifNotNil: [ :semaphore | semaphore wait ].
 	^ exitStatus  
 ]
 
@@ -1108,10 +1165,7 @@ OSSUnixSubprocess >> waitForExitPollingEvery: aDelay doing: aClosure [
 	" IMPORTANT: read first the comment of #waitForExit. 
 	
 	This method does NOT use #runAndWait nor #waitForExit. Instead, it does an image-based polling to check status of child process. 
-	Note that the loop does send #queryExitStatus which is the method that indeeds does the waitpid() to check it.
-	This is not strictly necessary because the childWatcher of the OSSVMProcess
-	takes care of capturing SIGCHDL and update exitStatus. 
-	However, as a more reliable solution, we can also check exit status here in case there are missed SIGCHLD or whatever.
+	The loop only reads the exit status: the childWatcher of the OSSVMProcess is the one that collects it.
 	
 	As part of the loop, besides checking the exit status (#queryExitStatus) it also evaluates aClosure
 	
@@ -1163,10 +1217,8 @@ OSSUnixSubprocess >> waitForExitPollingEvery: aDelay retrievingStreams: retrieve
 
 { #category : 'waiting' }
 OSSUnixSubprocess >> waitForExitWithTimeout: aDuration [
-	"The waiting in this case is efficient since it is NOT done with a delay polling but using the SIGCHLD handler of OSSVMProcess childWatcher. The childWatcher when received a SIGCHLD will detect the child 
-	that died and will send #processHasExitNotification to such a child. 
-	In #processHasExitNotification the child will signal this 'mutexForSigchld' and hence
-	make the #waitForExit to proceed.  
+	"The waiting in this case is efficient since it is done with a semaphore, which #processHasExitNotification signals
+	once the childWatcher of OSSVMProcess has collected the exit status.
 	
 	IMPORTANT: This kind of waiting could generate a deadlock when the user uses pipes 
 	for mapping standard streams and the child writes a lot of stuff into it. Basically, there is a problem in
@@ -1180,15 +1232,20 @@ OSSUnixSubprocess >> waitForExitWithTimeout: aDuration [
 	Therefore, use this method (and all its senders) only when using FileStreams for the standard streams, 
 	when not defining standard streams at all, or when you know the command to be executed does not write much in stdout/stderr."
 
-	| expired |
-	exitStatus ifNotNil: [ ^ exitStatus ].
-
-	mutexForSigchld := Semaphore new.
+	| semaphore expired |
+	semaphore := self exitSemaphore ifNil: [ ^ exitStatus ].
 	expired := SystemVersion current major < 12
-		ifTrue: [ mutexForSigchld waitTimeoutMSecs: aDuration asMilliSeconds ]
-		ifFalse: [ mutexForSigchld waitTimeoutMilliseconds: aDuration asMilliSeconds ].
+		ifTrue: [ semaphore waitTimeoutMSecs: aDuration asMilliSeconds ]
+		ifFalse: [ semaphore waitTimeoutMilliseconds: aDuration asMilliSeconds ].
 	expired ifTrue: [ OSSTimeout signal: 'Process not finished after ', aDuration asString ].
 	^ exitStatus  
+]
+
+{ #category : 'waiting' }
+OSSUnixSubprocess >> waiterCount [
+	"A semaphore that a version without this count created has one waiter"
+
+	^ waiterCount ifNil: [ 1 ]
 ]
 
 { #category : 'settings' }

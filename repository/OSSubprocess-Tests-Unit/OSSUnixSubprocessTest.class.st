@@ -14,13 +14,45 @@ OSSUnixSubprocessTest class >> isAbstract [
 ]
 
 { #category : #helpers }
+OSSUnixSubprocessTest >> assertSignals: aNumber of: aSemaphore [
+	aNumber timesRepeat: [
+		| expired |
+		expired := SystemVersion current major < 12
+			ifTrue: [ aSemaphore waitTimeoutMSecs: 5000 ]
+			ifFalse: [ aSemaphore waitTimeoutMilliseconds: 5000 ].
+		self deny: expired ]
+]
+
+{ #category : #helpers }
 OSSUnixSubprocessTest >> assertStreamsInfoWithPrevious: anObject [ 
 	self assert: self getStreamsInfoForRunningTest equals: anObject
 ]
 
 { #category : #helpers }
+OSSUnixSubprocessTest >> ffiLibraryName [
+	^ LibC
+]
+
+{ #category : #helpers }
 OSSUnixSubprocessTest >> getStreamsInfoForRunningTest [
 	^ self numberOfOpenFiles 
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> hexadecimalOf: aVariableName from: aCommand [
+	"Answers the value that the shell started by aCommand sees for aVariableName, as hexadecimal digits"
+	aCommand
+		shell: '/bin/sh' command: 'printf %s "$', aVariableName, '" | od -An -v -tx1 | tr -d " \n"';
+		redirectStdout;
+		runAndWaitOnExitDo: [ :command :outString | ^ outString ]
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> isAboutToWait: aProcess [
+	"Answers whether the next step of aProcess is the wait of #waitForExit"
+	| context |
+	context := aProcess suspendedContext.
+	^ context selector = #waitForExit and: [ context instructionStream selectorToSendOrSelf = #wait ]
 ]
 
 { #category : #helpers }
@@ -76,6 +108,16 @@ OSSUnixSubprocessTest >> ppidOf: childPid [
 	tmpFileName asFileReference ensureDelete.
 	^ openFilesNumber
 	
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> primitiveSetenv: aName value: aValue [
+	^ self ffiCall: #( int setenv ( void* aName , void* aValue , int 1 ) )
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> primitiveUnsetenv: aName [
+	^ self ffiCall: #( int unsetenv ( void* aName ) )
 ]
 
 { #category : #'tests - env' }
@@ -536,6 +578,40 @@ OSSUnixSubprocessTest >> testGetChildStatusBeforeAndAfterFinishing [
 ]
 
 { #category : #'tests - env' }
+OSSUnixSubprocessTest >> testInheritSameBytes [
+	self utf8Values , self valuesThatAreNotUtf8Strings do: [ :bytes |
+		self withVariable: 'OSS_TEST' bytes: bytes during: [
+			self assert: (self hexadecimalOf: 'OSS_TEST' from: self newCommand) equals: bytes hex ] ]
+]
+
+{ #category : #'tests - env' }
+OSSUnixSubprocessTest >> testInheritSameBytesWithAnotherVariable [
+	self utf8Values , self valuesThatAreNotUtf8Strings do: [ :bytes |
+		self withVariable: 'OSS_TEST' bytes: bytes during: [
+			| command |
+			command := self newCommand
+				environmentAt: 'WHATEVER' put: 'hello';
+				addAllEnvVariablesFromParentWithoutOverride;
+				yourself.
+			self assert: (self hexadecimalOf: 'OSS_TEST' from: command) equals: bytes hex ] ]
+]
+
+{ #category : #'tests - env' }
+OSSUnixSubprocessTest >> testInheritSameEnvironment [
+	"What env prints is what the vmProcess has: the same entries, in the same order"
+	self withVariable: 'OSS_TEST' bytes: #[ 9 231 9 ] during: [
+		self newCommand
+			command: 'env';
+			arguments: #( '-0' );
+			redirectStdout;
+			runAndWaitPollingEvery: (Delay forMilliseconds: 50) retrievingStreams: true onExitDo: [ :command :outString |
+				self
+					assert: outString asByteArray
+					equals: (ByteArray streamContents: [ :stream |
+						self systemAccessor environmentEntries do: [ :entry | stream nextPutAll: entry; nextPut: 0 ] ]) ] ]
+]
+
+{ #category : #'tests - env' }
 OSSUnixSubprocessTest >> testInheritVarFromEnv [
 	| command | 
 	command := self newCommand
@@ -652,6 +728,14 @@ OSSUnixSubprocessTest >> testSetCustomVariableOutsideShellAndPassedToCommand [
 			self assert: outString trimmed equals: '${WHATEVER}'. 			
 		]
 
+]
+
+{ #category : #'tests - env' }
+OSSUnixSubprocessTest >> testSetVariableToSameString [
+	self utf8Values do: [ :bytes |
+		| command |
+		command := self newCommand environmentAt: 'OSS_TEST' put: bytes utf8Decoded; yourself.
+		self assert: (self hexadecimalOf: 'OSS_TEST' from: command) equals: bytes hex ]
 ]
 
 { #category : #'tests - wait' }
@@ -858,6 +942,34 @@ OSSUnixSubprocessTest >> testWaitForExit [
 ]
 
 { #category : #'tests - wait' }
+OSSUnixSubprocessTest >> testWaitForExitDoesNotDependOnOtherWaiters [
+	"Those who waited first get no processor time after the exit, and are then terminated"
+	| command waits firstWaiters otherWaiters |
+	command := self newCommand.
+	waits := {
+		[ command waitForExit ].
+		[ command waitForExitWithTimeout: 10 seconds ] }.
+	firstWaiters := waits collect: [ :wait | wait forkAt: Processor userBackgroundPriority ].
+	(Delay forMilliseconds: 100) wait.
+	otherWaiters := waits collect: [ :wait | wait forkAt: Processor activePriority + 1 ].
+	command setExitStatus: 0; processHasExitNotification.
+	firstWaiters do: [ :waiter | waiter terminate ].
+	otherWaiters do: [ :waiter | self assert: waiter isTerminated ]
+]
+
+{ #category : #'tests - wait' }
+OSSUnixSubprocessTest >> testWaitForExitFromSeveralProcesses [
+	| command ended |
+	command := self newCommand
+		command: '/bin/sleep';
+		arguments: #( '1' );
+		run.
+	ended := Semaphore new.
+	3 timesRepeat: [ [ command waitForExit. ended signal ] fork ].
+	self assertSignals: 3 of: ended
+]
+
+{ #category : #'tests - wait' }
 OSSUnixSubprocessTest >> testWaitForExitPolling [
 	| command | 
 	
@@ -908,6 +1020,25 @@ OSSUnixSubprocessTest >> testWaitForExitPollingEveryDoing [
 		].
 
 	
+]
+
+{ #category : #'tests - wait' }
+OSSUnixSubprocessTest >> testWaitForExitWhenProcessExitsAtAnyMoment [
+	"The exit comes after the first step of #waitForExit, then after the second one, and so on until it is about to wait"
+	| steps isAboutToWait |
+	steps := 0.
+	[
+		| command waiter ended |
+		command := self newCommand.
+		ended := Semaphore new.
+		waiter := [ command waitForExit. ended signal ] newProcess.
+		steps := steps + 1.
+		steps timesRepeat: [ waiter step ].
+		isAboutToWait := self isAboutToWait: waiter.
+		[ command setExitStatus: 0; processHasExitNotification ] forkAt: Processor activePriority + 1.
+		waiter resume.
+		self assertSignals: 1 of: ended.
+		isAboutToWait ] whileFalse
 ]
 
 { #category : #'tests - wait' }
@@ -980,10 +1111,37 @@ OSSUnixSubprocessTest >> testWorkingDirectory [
 ]
 
 { #category : #helpers }
+OSSUnixSubprocessTest >> utf8Values [
+	"Outer tabs, a character that fits in a byte but is not ASCII, and an emoji"
+	^ {
+		#[ 9 49 9 50 9 ].
+		#[ 70 114 97 110 195 167 97 105 115 ].
+		#[ 240 159 146 163 ] }
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> valuesThatAreNotUtf8Strings [
+	"Latin-1, a sequence cut before its end, and a byte order mark, which a decoder skips"
+	^ {
+		#[ 70 114 97 110 231 97 105 115 ].
+		#[ 70 231 ].
+		#[ 239 187 191 65 ] }
+]
+
+{ #category : #helpers }
 OSSUnixSubprocessTest >> withNonAsciiDirectoryDo: aBlock [ 
 	| directory |
 	directory := FileLocator temp / (self class name , '-éoï-' , UUIDGenerator next asString).
 	directory ensureCreateDirectory.
 	[ aBlock cull: directory asFileReference ]
 	ensure: [ directory ensureDeleteAll ]
+]
+
+{ #category : #helpers }
+OSSUnixSubprocessTest >> withVariable: aName bytes: aByteArray during: aBlock [
+	"Evaluates aBlock while the environment of the vmProcess holds exactly aByteArray for aName"
+	| name |
+	name := aName asByteArray , #[ 0 ].
+	self primitiveSetenv: name value: aByteArray , #[ 0 ].
+	aBlock ensure: [ self primitiveUnsetenv: name ]
 ]
